@@ -1,6 +1,7 @@
 package com.dshatz.exposeddataclass.ksp
 
 import com.dshatz.exposed_crud.*
+import com.dshatz.exposed_crud.interfaces.AttributeConverter
 import com.dshatz.exposeddataclass.*
 import com.google.devtools.ksp.processing.*
 import com.google.devtools.ksp.symbol.*
@@ -70,12 +71,46 @@ class KspProcessor(
     @Throws(ProcessorException::class)
     private fun processEntity(entityClass: KSClassDeclaration): EntityModel {
         val tableAnnotation = entityClass.getAnnotation(Table::class)
-        val tableName = tableAnnotation?.getArgumentAs<String>() ?: entityClass.toClassName().simpleName
+        val tableAnnotationName = tableAnnotation?.getArgumentAs<String>()?.takeUnless { it.isNullOrBlank() }
+        val entityAnnotation = entityClass.getAnnotation(Entity::class)
+        val entityAnnotationName = entityAnnotation?.getArgumentAs<String>()?.takeUnless { it.isNullOrBlank() }
+        val tableName = tableAnnotationName ?: entityAnnotationName ?: entityClass.toClassName().simpleName
         val props = entityClass.getAllProperties()
         val idProps = entityClass.findPropsWithAnnotation(Id::class)
 
         val referenceProps = props.filter { it.getAnnotation(References::class) != null }
         val backReferenceProps = props.filter { it.getAnnotation(BackReference::class) != null }
+        
+        val constructorParameters = entityClass.primaryConstructor?.parameters
+            ?.associate { it.name?.asString() to it.hasDefault } ?: emptyMap()
+
+        fun KSPropertyDeclaration.isReferenceProp() =
+            this in referenceProps || this in backReferenceProps
+
+        fun KSPropertyDeclaration.hasTransientMarker() =
+            hasTransientAnnotation() || getter.hasTransientAnnotation() || setter.hasTransientAnnotation()
+
+        fun KSPropertyDeclaration.validateTransientConstructorParam() {
+            val constructorDefault = constructorParameters[getPropName()] ?: return
+            if (!constructorDefault && !type.toTypeName().isNullable) {
+                throw ProcessorException(
+                    "@Transient property '${getPropName()}' must be nullable or declare a default value in the constructor.",
+                    this
+                )
+            }
+        }
+
+        val ignoredProps = props.filter { prop ->
+            if (prop.isReferenceProp()) return@filter false
+            when {
+                prop.hasTransientMarker() -> {
+                    prop.validateTransientConstructorParam()
+                    true
+                }
+                !prop.hasBackingField -> true
+                else -> false
+            }
+        }
 
         val annotations = entityClass.annotations
             .filterNot { it.annotationType.toTypeName() == Entity::class.asTypeName() }
@@ -101,10 +136,30 @@ class KspProcessor(
                 FKInfo(remoteType, remoteColumn)
             }
 
-            val isStringProp = declaration.type.toTypeName().copy(nullable = false) == STRING
+            val autoIncrement = declaration.getAnnotation(Id::class)?.getArgumentAs<Boolean>() == true
+
+            val converter = declaration.getAnnotation(Convert::class)?.let {
+                val converterClass = it.getArgumentAs<KSType>(0)!!
+                val converterDeclaration = converterClass.declaration as KSClassDeclaration
+                val attributeConverterQualifiedName = AttributeConverter::class.qualifiedName
+                val attributeConverterType = converterDeclaration.superTypes.firstOrNull { superType ->
+                    try {
+                        val resolved = superType.resolve()
+                        resolved.declaration.qualifiedName?.asString() == attributeConverterQualifiedName
+                    } catch (e: Exception) {
+                        false
+                    }
+                }?.resolve() ?: throw ProcessorException("Could not find AttributeConverter supertype for converter", declaration)
+                
+                val targetType = attributeConverterType.arguments[1].type!!.resolve().toTypeName()
+                ConverterInfo(converterClass.toTypeName(), targetType)
+            }
+
+            val columnType = converter?.targetType ?: declaration.type.toTypeName()
+            val isStringProp = columnType.copy(nullable = false) == STRING
             val textProps = listOf(Collate::class, Varchar::class, Text::class, MediumText::class, LargeText::class).mapNotNull {
                 declaration.getAnnotation(it)?.also {
-                    if (!isStringProp) throw ProcessorException(it.annotationType.toTypeName().toString() + " can only be used on a String property.", it)
+                    if (!isStringProp) throw ProcessorException(it.annotationType.toTypeName().toString() + " can only be used on a String property or a property with a String converter target type.", it)
                 }
             }
             val otherProps = listOf(Json::class, Jsonb::class).mapNotNull {
@@ -130,9 +185,6 @@ class KspProcessor(
                 }
             }
 
-            val autoIncrement = declaration.getAnnotation(Id::class)?.getArgumentAs<Boolean>() == true
-
-
             return ColumnModel(
                 declaration = declaration,
                 nameInEntity = name,
@@ -142,7 +194,9 @@ class KspProcessor(
                 autoIncrementing = autoIncrement,
                 default = default,
                 foreignKey = foreignKey,
-                attrs = props + otherProps
+                attrs = props + otherProps,
+                converter = converter,
+                isMutable = declaration.isMutable,
             ).also {
                 val uniqueIndexName = declaration.getAnnotation(Unique::class)?.getArgumentAs<String>()
                 if (uniqueIndexName != null) {
@@ -151,7 +205,7 @@ class KspProcessor(
             }
         }
 
-        val columns = (props - referenceProps - backReferenceProps).associateWith { declaration ->
+        val columns = (props - ignoredProps - referenceProps - backReferenceProps).associateWith { declaration ->
             computeProp(declaration)
         }
 
@@ -199,6 +253,14 @@ class KspProcessor(
             backReferences = backRefColumns
         )
     }
+
+    private fun KSAnnotated?.hasTransientAnnotation(): Boolean =
+        this?.annotations?.any {
+            when (it.annotationType.resolve().declaration.qualifiedName?.asString()) {
+                "kotlin.jvm.Transient", "kotlinx.serialization.Transient" -> true
+                else -> false
+            }
+        } == true
 
     private fun validate(models: Iterable<EntityModel>) {
         models.forEach { table ->

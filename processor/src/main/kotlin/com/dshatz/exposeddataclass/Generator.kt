@@ -58,6 +58,7 @@ class Generator(
             tableDef.addFunction(generateUpdateApplicator(tableModel, true))
             tableDef.addFunction(generateUpdateApplicator(tableModel, false))
             tableDef.addFunction(generatePKMaker(tableModel))
+            tableDef.addFunction(generateSetId(tableModel))
             tableDef.addTableSuperclass(tableModel)
             if (tableModel.uniques.isNotEmpty()) {
                 tableDef.addInitializerBlock(CodeBlock.builder().apply {
@@ -121,7 +122,9 @@ class Generator(
 
                 } else {
                     // Not a FK
-                    if (this in tableModel.primaryKey) {
+                    if (converter != null) {
+                        converter.targetType
+                    } else if (this in tableModel.primaryKey) {
                         // column part of PK
                         if (tableModel.primaryKey is PrimaryKey.Simple) {
                             // Column is the sole PK.
@@ -220,6 +223,32 @@ class Generator(
             }
         }
         return spec.addCode(CodeBlock.of("return %T(%L, %T)", model.entityIdType(), code, model.tableClass)).build()
+    }
+
+    private fun generateSetId(model: EntityModel): FunSpec {
+        val spec = FunSpec.builder("setId")
+            .addModifiers(KModifier.OVERRIDE)
+            .returns(model.originalClassName)
+            .addParameter(ParameterSpec("data", model.originalClassName))
+            .addParameter(ParameterSpec("id", model.idType()))
+
+        return when (model.primaryKey) {
+            is PrimaryKey.Composite -> {
+                spec.addStatement("throw UnsupportedOperationException(%S)", 
+                    "setId is not supported for composite keys")
+                    .build()
+            }
+            is PrimaryKey.Simple -> {
+                val idProp = model.primaryKey.prop
+                if (idProp.isMutable) {
+                    spec.addStatement("data.%N = id", idProp.nameInEntity)
+                    spec.addStatement("return data")
+                } else {
+                    spec.addStatement("return data.copy(%N = id)", idProp.nameInEntity)
+                }
+                spec.build()
+            }
+        }
     }
 
     /**
@@ -336,23 +365,50 @@ class Generator(
             }
 
         } else {
+
             // Not a FK
-            val typeFun = exposedTypeFun(columnName)
-            initializer.add(typeFun)
-            if (autoIncrementing) initializer.add(".autoIncrement()")
-            default?.let { initializer.add(".default(%L)", it) }
-            if (type.isNullable) initializer.add(".nullable()")
-            if (this in tableModel.primaryKey) {
-                // column part of PK
-                initializer.add(".entityId()")
-                if (tableModel.primaryKey is PrimaryKey.Simple) {
-                    // Column is the sole PK.
-                    tableModel.entityIdType()
+            if (converter != null) {
+                val typeFun = exposedTypeFun(columnName, converter.targetType)
+                initializer.add(typeFun)
+                
+                val converterInstance = CodeBlock.of("%T()", converter.converterClass)
+                val targetTypeNonNull = converter.targetType.copy(nullable = false)
+                val entityTypeNonNull = type.copy(nullable = false)
+                
+                if (type.isNullable) {
+                    // For nullable entity types, make the base column nullable first, then transform
+                    initializer.add(".nullable()")
+                    initializer.add(".transform({ it: %T? -> %L.convertToEntityAttribute(it) }, { it: %T? -> %L.convertToDatabaseColumn(it) })", 
+                        targetTypeNonNull, converterInstance, entityTypeNonNull, converterInstance)
                 } else {
-                    // Column is part of a composite PK.
-                    EntityID::class.asTypeName().parameterizedBy(type)
+                    // For non-nullable entity types, transform without nullable
+                    // But if converter target type is nullable, we need to handle it in transform
+                    if (converter.targetType.isNullable) {
+                        initializer.add(".transform({ it: %T? -> %L.convertToEntityAttribute(it) }, { %L.convertToDatabaseColumn(it) })", 
+                            targetTypeNonNull, converterInstance, converterInstance)
+                    } else {
+                        initializer.add(".transform({ %L.convertToEntityAttribute(it) }, { %L.convertToDatabaseColumn(it) })", converterInstance, converterInstance)
+                    }
                 }
-            } else type
+                type
+            } else {
+                val typeFun = exposedTypeFun(columnName)
+                initializer.add(typeFun)
+                if (autoIncrementing) initializer.add(".autoIncrement()")
+                default?.let { initializer.add(".default(%L)", it) }
+                if (type.isNullable) initializer.add(".nullable()")
+                if (this in tableModel.primaryKey) {
+                    // column part of PK
+                    initializer.add(".entityId()")
+                    if (tableModel.primaryKey is PrimaryKey.Simple) {
+                        // Column is the sole PK.
+                        tableModel.entityIdType()
+                    } else {
+                        // Column is part of a composite PK.
+                        EntityID::class.asTypeName().parameterizedBy(type)
+                    }
+                } else type
+            }
         }
 
         val propType = Column::class.asTypeName().parameterizedBy(colType)
@@ -363,7 +419,7 @@ class Generator(
         return spec.initializer(initializer.build()).build()
     }
 
-    private fun ColumnModel.exposedTypeFun(colName: String): CodeBlock {
+    private fun ColumnModel.exposedTypeFun(colName: String, overrideType: TypeName? = null): CodeBlock {
         val kotlinDateTimePackage = "org.jetbrains.exposed.sql.kotlin.datetime"
         fun makeBuiltinCode(name: String): CodeBlock {
             return CodeBlock.of("%N(%S)", MemberName(Table::class.asClassName(), name), colName)
@@ -372,6 +428,13 @@ class Generator(
             return CodeBlock.of(
                 "%M(%S)",
                 MemberName("org.jetbrains.exposed.sql.kotlin.datetime", name, isExtension = true),
+                colName
+            )
+        }
+        fun makeJavaTimeCode(name: String): CodeBlock {
+            return CodeBlock.of(
+                "%M(%S)",
+                MemberName("org.jetbrains.exposed.sql.javatime", name, isExtension = true),
                 colName
             )
         }
@@ -402,7 +465,7 @@ class Generator(
                 jsonFormatAccessors[typeAttr.formatName] ?: throw ProcessorException("Could not find json format with name ${typeAttr.formatName}. Please define it with @JsonFormat.", declaration)
             )
         }
-        val nonNullType = type.copy(nullable = false)
+        val nonNullType = (overrideType ?: type).copy(nullable = false)
 
         val colTypeAttrs = attrs.filterIsInstance<FieldAttrs.ColType>()
 
@@ -437,6 +500,11 @@ class Generator(
                     "kotlinx.datetime.LocalDate" -> makeKotlinDatetimeCode("date")
                     "kotlinx.datetime.LocalDateTime" -> makeKotlinDatetimeCode("datetime")
                     "kotlinx.datetime.Instant" -> makeKotlinDatetimeCode("timestamp")
+                    "kotlinx.datetime.LocalTime" -> makeKotlinDatetimeCode("time")
+                    "java.time.LocalDate" -> makeJavaTimeCode("date")
+                    "java.time.LocalDateTime" -> makeJavaTimeCode("datetime")
+                    "java.time.Instant" -> makeJavaTimeCode("timestamp")
+                    "java.time.LocalTime" -> makeJavaTimeCode("time")
                     "java.math.BigDecimal" -> makeBuiltinCode("decimal")
                     "java.util.UUID" -> makeBuiltinCode("uuid")
                     else -> {
